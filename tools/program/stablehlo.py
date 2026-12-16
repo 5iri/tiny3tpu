@@ -8,12 +8,13 @@ import collections
 import numpy as np
 from ._schedule import ExecutionPlan, Node, ProgramError
 from .compiler import _compile_schedule
+from .indexing import AffineMap, strides, map_array
 
 
 def _bindings():
     try:
         from jaxlib.mlir import ir
-        from jaxlib.mlir.dialects import stablehlo, func
+        from jaxlib.mlir.dialects import stablehlo, func, sdy
         import jaxlib.mlir._mlir_libs._jax_mlir_ext as registration
     except ImportError as exc:
         raise ProgramError('StableHLO compiler requires the tested jaxlib MLIR bindings (see docs_stablehlo.md)') from exc
@@ -23,18 +24,27 @@ def _bindings():
     context.append_dialect_registry(registry)
     context.load_all_available_dialects()
     stablehlo.register_dialect(context)
+    sdy.register_dialect(context)
     return ir, stablehlo, func, context
 
 
 class Lowering:
-    def __init__(self, module, ir, hlo, func):
+    def __init__(self, module, ir, hlo, func, *, stream_projection=False,stream_vector=False):
         self.ir, self.hlo, self.func = ir, hlo, func
         self.plan = ExecutionPlan()
         self.functions = {}
         self.calls = []
+        self.stream_projection=stream_projection
+        self.stream_vector=stream_vector
         self.source_ops = collections.Counter()
         for item in module.body.operations:
             op = item.operation
+            if op.name=='sdy.mesh':
+                from jaxlib.mlir.dialects import sdy
+                mesh=sdy.MeshAttr(op.attributes['mesh'])
+                if any(sdy.MeshAxisAttr(axis).size!=1 for axis in mesh.axes):
+                    self.fail(op,'distributed device meshes have no backend lowering')
+                continue
             if op.name != 'func.func':
                 self.fail(op, 'only func.func definitions are supported at module scope')
             self.functions[ir.StringAttr(op.attributes['sym_name']).value] = op
@@ -123,8 +133,42 @@ class Lowering:
             if name == 'func.call':
                 outs = self.function(self.ir.FlatSymbolRefAttr(op.attributes['callee']).value, ins)
             elif name == 'stablehlo.composite':
-                # Use the supplied decomposition, never infer semantics from a name.
-                outs = self.function(self.ir.FlatSymbolRefAttr(op.attributes['decomposition']).value, ins)
+                composite_name=self.ir.StringAttr(op.attributes['name']).value
+                version=self.ir.IntegerAttr(op.attributes['version']).value if 'version' in op.attributes else 0
+                attributes=(self.ir.DictAttr(op.attributes['composite_attributes'])
+                            if 'composite_attributes' in op.attributes else ())
+                recognized=(self.stream_projection and composite_name=='tiny3tpu.w8a24_projection' and
+                            version==1 and len(attributes)==0 and len(values)==3 and len(op.results)==1 and
+                            len(values[0].shape)==2 and 64<=values[0].shape[1]<=4096 and values[0].shape[1]%64==0)
+                vector=(self.stream_vector and composite_name in ('tiny3tpu.gelu_gate','tiny3tpu.silu_gate') and version==1 and
+                        len(attributes)==0 and len(values)==2 and len(op.results)==1 and 0<values[0].size<=65536)
+                rms=(self.stream_vector and composite_name in ('tiny3tpu.rms_norm','tiny3tpu.rms_norm_direct') and version==1 and
+                     len(attributes)==0 and len(values)==2 and len(op.results)==1 and
+                     len(values[0].shape)==2 and 0<values[0].shape[1]<=4096)
+                other_vector=(self.stream_vector and composite_name in ('tiny3tpu.softmax_rows','tiny3tpu.rotary_pairs') and
+                    version==1 and len(attributes)==0 and len(values)==(1 if composite_name.endswith('softmax_rows') else 2) and
+                    len(op.results)==1 and len(values[0].shape)==2 and 0<values[0].shape[1]<=4096)
+                lookup=(composite_name=='tiny3tpu.lookup_linear' and version==1 and
+                    len(attributes)==0 and len(values)==2 and len(op.results)==1)
+                if lookup:
+                    outs=[p.operation('lookup_linear',ins,*self.spec(op.results[0].type),
+                                      source={'op':name,'location':str(op.location)})]
+                elif other_vector:
+                    outs=[p.operation(composite_name.split('.')[-1],ins,*self.spec(op.results[0].type),
+                                      source={'op':name,'location':str(op.location)})]
+                elif rms:
+                    outs=[p.operation(composite_name.split('.')[-1],ins,*self.spec(op.results[0].type),
+                                      source={'op':name,'location':str(op.location)})]
+                elif vector:
+                    outs=[p.operation(composite_name.split('.')[-1],ins,*self.spec(op.results[0].type),
+                                      source={'op':name,'location':str(op.location)})]
+                elif recognized:
+                    # Explicit versioned external-operation contract. Unknown
+                    # names/versions/attributes/shapes retain their decomposition.
+                    outs=[p.operation('w8a24_projection',ins,*self.spec(op.results[0].type),
+                                      source={'op':name,'location':str(op.location)})]
+                else:
+                    outs = self.function(self.ir.FlatSymbolRefAttr(op.attributes['decomposition']).value, ins)
             elif name == 'stablehlo.while':
                 carry = ins
                 unroll_limit=16
@@ -144,9 +188,9 @@ class Lowering:
                 shape, dtype = self.spec(op.results[0].type)
                 data = np.asarray(self.ir.DenseElementsAttr(op.attributes['value'])).reshape(shape)
                 outs = [p.value(shape, dtype, data)]
-            elif name in ('stablehlo.sort','stablehlo.reduce_window','stablehlo.remainder','stablehlo.floor') and all(v.data is not None for v in values):
-                # These pure operations have interpreter semantics but no
-                # runtime implementation. Specialize static model metadata.
+            elif name in ('stablehlo.sort','stablehlo.reduce_window','stablehlo.remainder','stablehlo.floor','stablehlo.power') and all(v.data is not None for v in values):
+                # Specialize static metadata using interpreter semantics;
+                # sort and power still have no dynamic backend implementation.
                 arrays = self.evaluate(op, [v.data for v in values])
                 outs = [p.value(*self.spec(r.type), a) for r,a in zip(op.results,arrays)]
                 p.folded += 1
@@ -168,7 +212,7 @@ class Lowering:
                 # Validate operation semantics even when operands happen to be constant.
                 opcode, inputs, params = self.operation(op, ins, shape, dtype)
                 if opcode=='index' and p.values[inputs[0]].data is not None:
-                    data=p.values[inputs[0]].data.ravel()[np.asarray(params['map'],dtype=np.int64)].reshape(shape)
+                    data=p.values[inputs[0]].data.ravel()[map_array(params['map'])].reshape(shape)
                     outs=[p.value(shape,dtype,data)]
                     p.folded+=1
                 elif all(v.data is not None for v in values):
@@ -271,7 +315,10 @@ class Lowering:
         simple = {'add': 'add', 'subtract': 'sub', 'multiply': 'mul', 'divide': 'div',
                   'negate': 'neg', 'abs': 'abs', 'sqrt': 'sqrt', 'atan2': 'atan2',
                   'minimum': 'min', 'maximum': 'max', 'sign': 'sign', 'convert': 'convert_element_type',
-                  'sine':'sin','cosine':'cos','exponential':'exp','floor':'floor','and':'and','or':'or','xor':'xor','not':'not'}
+                  'sine':'sin','cosine':'cos','exponential':'exp','floor':'floor','and':'and','or':'or','xor':'xor','not':'not',
+                  'rsqrt':'rsqrt','tanh':'tanh','round_nearest_even':'round_nearest_even','remainder':'remainder'}
+        simple['shift_right_arithmetic']='shift_right_arithmetic'
+        simple['bitcast_convert']='bitcast_convert'
         if op.name.startswith('stablehlo.') and name in simple:
             return simple[name], ins, {}
         if name=='iota':
@@ -286,20 +333,34 @@ class Lowering:
             return direction, ins, {}
         if name == 'select':
             return 'select_n', [ins[0], ins[2], ins[1]], {}
+        if name in ('dynamic_slice','dynamic_update_slice'):
+            return name,ins,({'slice_sizes':self.ints(attrs['slice_sizes'])} if name=='dynamic_slice' else {})
         if name=='gather' and values[1].data is None:
             dn=self.hlo.GatherDimensionNumbers(attrs['dimension_numbers'])
             return 'gather',ins,{
                 field:list(getattr(dn,field)) for field in ('offset_dims','collapsed_slice_dims',
                     'operand_batching_dims','start_indices_batching_dims','start_index_map')
             }|{'index_vector_dim':dn.index_vector_dim,'slice_sizes':self.ints(attrs['slice_sizes'])}
-        if name in ('reshape', 'slice', 'transpose', 'broadcast_in_dim', 'gather'):
+        if name=='reshape':return 'index',ins,{'map':range(values[0].size)}
+        if name=='transpose':
+            axes=self.ints(attrs['permutation']);steps=strides(values[0].shape)
+            return 'index',ins,{'map':AffineMap(shape,tuple(steps[d] for d in axes))}
+        if name=='broadcast_in_dim':
+            dimensions=self.ints(attrs['broadcast_dimensions']);steps=[0]*len(shape)
+            for axis,dim in enumerate(dimensions):
+                if values[0].shape[axis]!=1:steps[dim]=strides(values[0].shape)[axis]
+            return 'index',ins,{'map':AffineMap(shape,tuple(steps))}
+        if name=='slice':
+            steps=strides(values[0].shape);starts=self.ints(attrs['start_indices']);increments=self.ints(attrs['strides'])
+            return 'index',ins,{'map':AffineMap(shape,tuple(s*t for s,t in zip(steps,increments)),sum(s*t for s,t in zip(steps,starts)))}
+        if name == 'gather':
             source = np.arange(values[0].size, dtype=np.int32).reshape(values[0].shape)
             mapping = self.evaluate(op, [source] + [v.data for v in values[1:]], index_result=True)[0]
             return 'index', ins[:1], {'map': mapping.ravel().tolist()}
         if name == 'concatenate':
             nonempty = [i for i in ins if p.values[i].size]
             if len(nonempty)==1:
-                return 'index',nonempty,{'map':list(range(p.values[nonempty[0]].size))}
+                return 'index',nonempty,{'map':range(p.values[nonempty[0]].size)}
             return name, nonempty, {'axis': self.ir.IntegerAttr(attrs['dimension']).value}
         if name == 'reduce':
             reducer=self.reducer(op)
@@ -313,6 +374,22 @@ class Lowering:
                 kept = tuple(v for a, v in enumerate(index) if a not in axes)
                 mapping.append(int(np.ravel_multi_index(kept, shape)) if shape else 0)
             return 'reduce', ins, {'map': mapping,'reducer':reducer}
+        if name=='reduce_window':
+            reducer=self.reducer(op)
+            if len(ins)!=2 or reducer not in ('add','min','max') or values[1].data is None:
+                self.fail(op,'reduce_window requires add/min/max with a constant identity initializer')
+            typ=values[0].dtype
+            limit=np.finfo(typ) if typ=='float32' else np.iinfo(typ)
+            identity=0 if reducer=='add' else ((np.inf if typ=='float32' else limit.max) if reducer=='min'
+                                             else (-np.inf if typ=='float32' else limit.min))
+            if values[1].data.size!=1 or values[1].data.item()!=identity:
+                self.fail(op,'reduce_window requires an identity initializer')
+            rank=len(values[0].shape)
+            return name,ins,dict(reducer=reducer,window_dimensions=self.ints(attrs['window_dimensions']),
+                window_strides=self.ints(attrs['window_strides']) if 'window_strides' in attrs else [1]*rank,
+                base_dilations=self.ints(attrs['base_dilations']) if 'base_dilations' in attrs else [1]*rank,
+                window_dilations=self.ints(attrs['window_dilations']) if 'window_dilations' in attrs else [1]*rank,
+                padding=np.asarray(self.ir.DenseElementsAttr(attrs['padding'])).tolist() if 'padding' in attrs else [[0,0]]*rank)
         if name == 'scatter':
             dn = self.hlo.ScatterDimensionNumbers(attrs['scatter_dimension_numbers'])
             reducer=self.reducer(op)
@@ -351,14 +428,14 @@ class Lowering:
             matrix_inputs=[]
             for value,perm,dimensions in ((values[0],lb+lf+lc,(m,k)),(values[1],rb+rc+rf,(k,cols))):
                 newshape=(batch,*dimensions) if lb else dimensions
-                mapping=np.arange(value.size).reshape(value.shape).transpose(perm).ravel().tolist()
+                mapping=AffineMap(tuple(value.shape[d] for d in perm),tuple(strides(value.shape)[d] for d in perm))
                 if value.data is not None:
                     matrix_inputs.append(p.value(newshape,value.dtype,value.data.transpose(perm).reshape(newshape)))
                 else:matrix_inputs.append(p.operation('index',[value.id],newshape,value.dtype,map=mapping))
             result_shape=(batch,m,cols) if lb else (m,cols)
             result=p.operation('matmul',matrix_inputs,result_shape,dtype,
                                source={'op':op.name,'location':str(op.location)})
-            return 'index',[result],{'map':list(range(int(np.prod(shape))))}
+            return 'index',[result],{'map':range(int(np.prod(shape)))}
         self.fail(op, 'no backend legalization registered')
 
 
@@ -384,7 +461,7 @@ def compile_stablehlo(source, output, options=None, *, entry='main'):
             for key in ('mhlo.num_partitions', 'mhlo.num_replicas'):
                 if key in module.operation.attributes and ir.IntegerAttr(module.operation.attributes[key]).value != 1:
                     raise ProgramError(f'{key}: distributed execution is not supported by this backend')
-            lowering = Lowering(module, ir, hlo, func)
+            lowering = Lowering(module, ir, hlo, func,stream_projection=bool(options and options.target.stream_projection),stream_vector=bool(options and options.target.stream_vector))
             if entry not in lowering.functions:
                 raise ProgramError(f'entry function @{entry} not found')
             function = lowering.functions[entry]

@@ -5,7 +5,7 @@ from ._schedule import ProgramError
 from .target import CPU, Target
 from .partition import partition_affine
 from .c_backend import emit_c
-from .optimize import compose_indices
+from .optimize import compose_indices,eliminate_common_subexpressions,batch_shared_integer_matmuls
 
 
 @dataclass(frozen=True)
@@ -23,6 +23,13 @@ class CompileOptions:
     prepack_constants: bool = True
     specialize_matmuls: bool = True
     gemm_policy: str = 'auto'
+    # Caller keeps input storage alive and disjoint from outputs/workspace.
+    borrow_inputs: bool = False
+    # Immutable logical INT8 input indices to prepare once in the TPU layout.
+    # Generated ABI appends uint32 buffers described by input_prepacking.
+    prepack_inputs: tuple[int, ...] = ()
+    common_subexpressions: bool = False
+    batch_shared_matmuls: bool = False
 
 
 def _compile_schedule(program, path, options=None):
@@ -33,6 +40,9 @@ def _compile_schedule(program, path, options=None):
     if any(p.values[i].size==0 for i in live):
         raise ProgramError('live empty tensor storage is unsupported; empty intermediates must specialize away')
     composed = compose_indices(p) if options.fusion else 0
+    cse=eliminate_common_subexpressions(p) if options.common_subexpressions else None
+    batching=(batch_shared_integer_matmuls(p,schedule_policy=options.target.mmio_schedule)
+              if options.batch_shared_matmuls and options.target.qgemm and options.gemm_policy!='cpu' else None)
     if options.affine_policy not in ('auto','force'):
         raise ProgramError('affine_policy must be auto or force')
     partitions = [];decisions=[]
@@ -56,9 +66,12 @@ def _compile_schedule(program, path, options=None):
                     math_mode=options.math_mode, allow_approximation=options.allow_approximation,
                     fusion=options.fusion, prepack_constants=options.prepack_constants,
                     specialize_matmuls=options.specialize_matmuls,
-                    gemm_policy=options.gemm_policy)
+                    gemm_policy=options.gemm_policy,borrow_inputs=options.borrow_inputs,
+                    prepack_inputs=options.prepack_inputs)
     report['gemm_policy'] = options.gemm_policy
     report['composed_index_maps'] = composed
+    report['common_subexpressions'] = cse
+    report['shared_matmul_batching'] = batching
     report['affine_placement_decisions'] = decisions
     report.update(target=options.target.describe(), program=p.summary(), partitions=partitions,
                   numerical_policy={

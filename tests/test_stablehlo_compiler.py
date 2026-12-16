@@ -84,7 +84,8 @@ class Compiled:
                                          math_mode=options.math_mode,allow_approximation=options.allow_approximation,
                                          fusion=options.fusion,prepack_constants=options.prepack_constants,
                                          specialize_matmuls=options.specialize_matmuls,
-                                         gemm_policy=options.gemm_policy)
+                                         gemm_policy=options.gemm_policy,borrow_inputs=options.borrow_inputs,
+                                         prepack_inputs=options.prepack_inputs)
             (self.path/'program.h').write_text(generated)
         (self.path/'check.c').write_text(harness)
         subprocess.run(['cc','-std=c11','-Wall','-Wextra','-Werror','-pedantic',
@@ -659,6 +660,11 @@ static void mock_write(unsigned offset,uint32_t value){
                             '-o',str(path/'out.h'),'--report',str(path/'report.json')],
                            cwd=ROOT,check=True,capture_output=True)
             self.assertEqual(json.loads((path/'report.json').read_text())['input_format'],'StableHLO')
+            subprocess.run([sys.executable,'-m','tools.program',str(path/'input.mlirbc'),
+                            '-o',str(path/'out.h'),'--report',str(path/'report.json'),
+                            '--target','kc705','--matmul-schedule','launches'],
+                           cwd=ROOT,check=True,capture_output=True)
+            self.assertEqual(json.loads((path/'report.json').read_text())['target']['mmio_schedule'],'launches')
             with self.assertRaisesRegex(ProgramError,'parsing/lowering failed'):
                 compile_stablehlo('invalid mlir',path/'bad.h')
             self.assertFalse((path/'bad.h').exists())

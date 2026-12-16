@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Execute generated tile kernels against the independent MMIO device model."""
 import ctypes
+from dataclasses import replace
 from pathlib import Path
 import sys
 import unittest
@@ -99,6 +100,63 @@ class MMIOCodegenTests(unittest.TestCase):
                 with self.subTest(constant=constant,prepack=prepack):
                     c,arrays,a,b = self.compile(5,9,7,batch=2,constant=constant,view=True,prepack=prepack)
                     self.check(c,arrays,a,b)
+
+    def test_schedule_policy_reduces_actual_register_traffic(self):
+        # Count transactions in the independent device model, not just in the
+        # compiler's estimator. Instant completion makes one poll sufficient.
+        for shape,counts in [((4,32,4),(195,97)),((8,32,8),(713,209)),
+                             ((16,32,16),(673,673)),((5,11,7),(79,79)),
+                             ((4,252,4),(653,653))]:
+            for policy,expected_count in zip(('launches','traffic'),counts):
+                with self.subTest(shape=shape,policy=policy):
+                    target=replace(KC705,mmio_schedule=policy)
+                    c,arrays,a,b=self.compile(*shape,target=target)
+                    self.check(c,arrays,a,b,flags=3|8)
+                    kernel=c.report['specialized_matmuls'][0]
+                    self.assertEqual(kernel['schedule_policy'],policy)
+                    self.assertEqual(c.library.accesses(),expected_count)
+                    self.assertEqual(kernel['register_transactions_min'],expected_count)
+                    self.assertEqual(c.library.launches(),kernel['launches'])
+
+    def test_cost_models_respect_their_calibrated_schedule(self):
+        for base in (KC705,KC705_DIRECT):
+            for policy in ('launches','traffic'):
+                target=replace(base,mmio_schedule=policy)
+                c,arrays,a,b=self.compile(8,32,8,target=target)
+                self.check(c,arrays,a,b)
+                decision=next(p for p in c.report['placement'] if p['op']=='matmul')['estimate']
+                kernel=c.report['specialized_matmuls'][0]
+                if base==KC705_DIRECT:
+                    for key in ('schedule','launches','register_transactions_min','schedule_policy'):
+                        self.assertEqual(decision[key],kernel[key])
+                else:
+                    # The mailbox model is calibrated for the generic driver;
+                    # its conservative estimate also applies to new kernels.
+                    self.assertEqual(decision['schedule_policy'],'launches')
+                    self.assertEqual(decision['register_transactions_min'],713)
+                    self.assertEqual(kernel['schedule_policy'],policy)
+        with self.assertRaises(ValueError):replace(KC705,mmio_schedule='invalid')
+
+    def test_auto_placement_keeps_measured_cpu_cases(self):
+        for base,shape,devices in ((KC705,(8,32,8),('cpu','cpu')),
+                                  (KC705,(8,784,60),('cpu','cpu')),
+                                  (KC705_DIRECT,(1,8,4),('cpu','tpu'))):
+            for policy,device in zip(('launches','traffic'),devices):
+                with self.subTest(target=base.name,shape=shape,policy=policy):
+                    c,arrays,a,b=self.compile(*shape,target=replace(base,mmio_schedule=policy),policy='auto')
+                    decision=next(p for p in c.report['placement'] if p['op']=='matmul')
+                    self.assertEqual(decision['device'],device)
+                    self.assertEqual(decision['estimate']['schedule_policy'],
+                                     policy if base==KC705_DIRECT else 'launches')
+                    c.library.configure(3,0)
+                    status,outputs=c.run(*arrays,mode=5)
+                    self.assertEqual(status,0)
+                    np.testing.assert_array_equal(outputs[0],a.astype(np.int64)@b.astype(np.int64))
+                    self.assertEqual(c.library.specialized_calls(),int(device=='tpu'))
+        c,arrays,a,b=self.compile(8,32,8,policy='auto',specialize=False)
+        decision=next(p for p in c.report['placement'] if p['op']=='matmul')
+        self.assertEqual(decision['estimate']['schedule_policy'],'launches')
+        self.assertEqual(decision['device'],'cpu')
 
     def test_shared_projection_kernel_uses_each_context(self):
         rng=np.random.default_rng(42)

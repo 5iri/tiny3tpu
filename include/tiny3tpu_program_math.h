@@ -7,19 +7,30 @@ static inline float t3p_fneg(float x) {return t3p_f32(t3p_u32_bits(x)^0x80000000
 static inline float t3p_fabs(float x) {return t3p_f32(t3p_u32_bits(x)&0x7fffffffU);}
 /* Freestanding float32 CPU fallback; no host runtime or allocation. */
 static inline int t3p_finite(float x) { return (t3p_u32_bits(x)&0x7f800000U)!=0x7f800000U; }
-static inline int t3p_feq(float a,float b) {
+/* Large generated RV32 graphs can exceed GCC's automatic inlining budget.
+ * An explicit firmware option keeps these small comparisons at their call
+ * sites so constant bounds simplify without changing NaN/signed-zero rules. */
+#ifndef TINY3TPU_INLINE_F32_COMPARE
+#define TINY3TPU_INLINE_F32_COMPARE 0
+#endif
+#if TINY3TPU_INLINE_F32_COMPARE && defined(__GNUC__)
+#define T3P_COMPARE_INLINE static inline __attribute__((always_inline))
+#else
+#define T3P_COMPARE_INLINE static inline
+#endif
+T3P_COMPARE_INLINE int t3p_feq(float a,float b) {
  uint32_t ua=t3p_u32_bits(a),ub=t3p_u32_bits(b),aa=ua&0x7fffffffU,ab=ub&0x7fffffffU;
  return aa<=0x7f800000U&&ab<=0x7f800000U&&(ua==ub||((aa|ab)==0U));
 }
-static inline int t3p_fne(float a,float b) {return !t3p_feq(a,b);}
-static inline int t3p_flt(float a,float b) {
+T3P_COMPARE_INLINE int t3p_fne(float a,float b) {return !t3p_feq(a,b);}
+T3P_COMPARE_INLINE int t3p_flt(float a,float b) {
  uint32_t ua=t3p_u32_bits(a),ub=t3p_u32_bits(b),aa=ua&0x7fffffffU,ab=ub&0x7fffffffU;
  if(aa>0x7f800000U||ab>0x7f800000U||((aa|ab)==0U))return 0;
  int32_t ka=(int32_t)(ua^((uint32_t)((int32_t)ua>>31)&0x7fffffffU));
  int32_t kb=(int32_t)(ub^((uint32_t)((int32_t)ub>>31)&0x7fffffffU));
  return ka<kb;
 }
-static inline int t3p_fle(float a,float b) {
+T3P_COMPARE_INLINE int t3p_fle(float a,float b) {
  uint32_t ua=t3p_u32_bits(a),ub=t3p_u32_bits(b),aa=ua&0x7fffffffU,ab=ub&0x7fffffffU;
  if(aa>0x7f800000U||ab>0x7f800000U)return 0;
  if((aa|ab)==0U)return 1;
@@ -27,8 +38,9 @@ static inline int t3p_fle(float a,float b) {
  int32_t kb=(int32_t)(ub^((uint32_t)((int32_t)ub>>31)&0x7fffffffU));
  return ka<=kb;
 }
-static inline int t3p_fgt(float a,float b) {return t3p_flt(b,a);}
-static inline int t3p_fge(float a,float b) {return t3p_fle(b,a);}
+T3P_COMPARE_INLINE int t3p_fgt(float a,float b) {return t3p_flt(b,a);}
+T3P_COMPARE_INLINE int t3p_fge(float a,float b) {return t3p_fle(b,a);}
+#undef T3P_COMPARE_INLINE
 /* Hardware MMIO FPU & Quantization unit at 0x20003040 (enabled by default on
  * RV32IM VexRiscv targets without hardware F extension). */
 #ifndef TINY3TPU_FPU_MMIO
@@ -91,6 +103,27 @@ static inline float t3p_floor(float x) {
  uint32_t mask=(UINT32_C(1)<<(23-exponent))-1;
  if(!(v.u&mask))return x;
  v.u&=~mask;return (v.u>>31) ? t3p_fsub(v.f,1.f) : v.f;
+}
+/* StableHLO round_nearest_even preserves signed zero and leaves integral
+ * binary32 values (including large magnitudes) unchanged. */
+static inline float t3p_round_even(float x) {
+ uint32_t bits=t3p_u32_bits(x),ax=bits&0x7fffffffU;
+ if(ax>=0x4b000000U||ax==0)return x;
+ float a=t3p_fabs(x),lo=t3p_floor(a),fraction=t3p_fsub(a,lo);
+ if(t3p_fgt(fraction,.5f)||(t3p_feq(fraction,.5f)&&((uint32_t)lo&1U)))lo=t3p_fadd(lo,1.f);
+ return bits>>31?t3p_fneg(lo):lo;
+}
+static inline int32_t t3p_rem_i32(int32_t a,int32_t b) {
+ if(!b)return a;
+ if(a==INT32_MIN&&b==-1)return 0;
+ return a%b;
+}
+static inline uint32_t t3p_rem_u32(uint32_t a,uint32_t b) {return b?a%b:a;}
+static inline int32_t t3p_sra_i32(int32_t a,uint32_t b) {
+ if(b>=32U)return a<0?-1:0;
+ if(!b)return a;
+ uint32_t bits=((uint32_t)a>>b)|(a<0?(UINT32_MAX<<(32U-b)):0U);
+ return bits<=INT32_MAX?(int32_t)bits:INT32_MIN+(int32_t)(bits-0x80000000U);
 }
 /* Default sqrt is correctly rounded binary32 (nearest, ties to even).
  * Define TINY3TPU_LEGACY_SQRT=1 when reproducing old firmware trajectories:
@@ -157,6 +190,25 @@ static inline float t3p_exp(float x) {
  if(n>127)return t3p_fmul(t3p_fmul(y,2.f),0x1p127f);
  if(n< -126)return t3p_fmul(t3p_fmul(y,t3p_f32((uint32_t)(n+24+127)<<23)),0x1p-24f);
  return t3p_fmul(y,t3p_f32((uint32_t)(n+127)<<23));
+}
+/* Stable small-argument polynomial avoids cancellation in 1-exp(-2*abs(x)).
+ * Elsewhere the negative exponential keeps infinities/large inputs bounded. */
+static inline float t3p_tanh(float x) {
+ uint32_t bits=t3p_u32_bits(x),ax=bits&0x7fffffffU;
+ if(ax>0x7f800000U)return t3p_f32(bits|0x00400000U);
+ if(ax==0)return x;
+ float a=t3p_fabs(x),y;
+ if(t3p_flt(a,.125f)){
+  float z=t3p_fmul(a,a);
+  float p=t3p_fadd(-17.f/315.f,t3p_fmul(z,62.f/2835.f));
+  p=t3p_fadd(2.f/15.f,t3p_fmul(z,p));
+  p=t3p_fadd(-1.f/3.f,t3p_fmul(z,p));
+  y=t3p_fadd(a,t3p_fmul(t3p_fmul(a,z),p));
+ }else{
+  float e=t3p_exp(t3p_fmul(-2.f,a));
+  y=t3p_div(t3p_fsub(1.f,e),t3p_fadd(1.f,e));
+ }
+ return bits>>31?t3p_fneg(y):y;
 }
 static inline float t3p_atan(float x) {
  int inv=t3p_fgt(x,1.f);if(inv)x=t3p_div(1.f,x);

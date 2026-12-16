@@ -28,20 +28,31 @@ def _stats_for_schedule(schedule, rs, ks, cs, m, k, n):
                 register_transactions_min=1 + a_words + b_words + 2 * launches + reads)
 
 
-def tile_statistics(m, k, n):
+def tile_statistics(m, k, n, *, policy='launches'):
     """Required word traffic, assuming one completion poll per launch.
 
     Counts include zero A words that preserve active cores' retained sums
     on a short K tail. Shared A/B tiles use hardware broadcast apertures.
     """
+    if policy not in ('launches', 'traffic'):
+        raise ValueError('MMIO schedule policy must be launches or traffic')
     candidates = [_stats_for_schedule(s, rs, ks, cs, m, k, n)
                   for s, rs, ks, cs in _SCHEDULES]
-    return min(candidates,
-               key=lambda item: (item['launches'], item['register_transactions_min']))
+    # Splitting K over eight cores reduces launches but requires reading and
+    # merging eight partial outputs on the CPU. On the register interface,
+    # retaining the sum in a core can be cheaper than using more cores at once.
+    if policy == 'traffic':
+        # Also charge one transaction-equivalent per launch for CPU loop and
+        # command bookkeeping beyond the start/poll transactions. Otherwise a
+        # tiny transfer saving can cause dozens of extra launches (4x252x4).
+        return min(candidates, key=lambda item: (
+            item['register_transactions_min'] + item['launches'],
+            item['launches'], item['register_transactions_min']))
+    return min(candidates, key=lambda item: (item['launches'], item['register_transactions_min']))
 
 
-def tile_schedule(m, k, n):
-    stats = tile_statistics(m, k, n)
+def tile_schedule(m, k, n, *, policy='launches'):
+    stats = tile_statistics(m, k, n, policy=policy)
     return stats['schedule'], stats['launches']
 
 
@@ -56,9 +67,11 @@ _SCHED_MACROS = {
 
 def emit_mmio_kernel(name, context_type, word_type, m, k, n,
                      lhs, rhs, output, ref, packed_a=None, packed_b=None,
-                     batch_expression='context->batch', base_pointers=False):
+                     batch_expression='context->batch', base_pointers=False,
+                     schedule_policy='traffic'):
     """Instantiate the pure-C MMIO kernel template in tiny3tpu_mmio_backend.h."""
-    schedule, _ = tile_schedule(m, k, n)
+    stats = tile_statistics(m, k, n, policy=schedule_policy)
+    schedule = stats['schedule']
     kt = (k + 3) // 4
     a_expr = '0' if packed_a else ref(lhs, f'batch*{m*k}+(_r)*{k}+(_c)')
     b_expr = '0' if packed_b else ref(rhs, f'batch*{k*n}+(_r)*{n}+(_c)')
@@ -80,5 +93,5 @@ def emit_mmio_kernel(name, context_type, word_type, m, k, n,
         '#undef T3P_MMIO_PA',
         '#undef T3P_MMIO_PB',
     ))
-    return code, dict(**tile_statistics(m, k, n),
+    return code, dict(**stats, schedule_policy=schedule_policy,
                       prepacked_operands=int(packed_a is not None) + int(packed_b is not None))

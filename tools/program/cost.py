@@ -34,14 +34,14 @@ class GemmCostModel:
         if not math.isfinite(self.minimum_speedup) or self.minimum_speedup < 1:
             raise ValueError('minimum_speedup must be finite and at least one')
 
-    def estimate(self, m, k, n):
-        traffic = tile_statistics(m, k, n)
+    def estimate(self, m, k, n, *, schedule_policy='launches'):
+        traffic = tile_statistics(m, k, n, policy=schedule_policy)
         launches = traffic['launches']
         transactions = traffic['register_transactions_min']
         cpu = m*k*n*self.cpu_mac_cycles+m*n*self.cpu_output_cycles
         tpu = transactions*self.register_cycles+launches*self.tile_packing_cycles
-        return dict(model=self.name, cpu_cycles=cpu, tpu_cycles=tpu,
-                    schedule=traffic['schedule'], launches=launches,
+        return dict(model=self.name, cpu_cycles=cpu, tpu_cycles=tpu, **traffic,
+                    schedule_policy=schedule_policy,
                     minimum_speedup=self.minimum_speedup,
                     profitable=tpu*self.minimum_speedup < cpu)
 
@@ -67,14 +67,14 @@ class SpecializedGemmCostModel(GemmCostModel):
                    (self.word_packing_cycles,self.launch_cycles,self.result_store_cycles)):
             raise ValueError('GEMM cost coefficients must be finite and nonnegative')
 
-    def estimate(self,m,k,n):
-        traffic=tile_statistics(m,k,n)
+    def estimate(self,m,k,n,*,schedule_policy='traffic'):
+        traffic=tile_statistics(m,k,n,policy=schedule_policy)
         cpu=m*k*n*self.cpu_mac_cycles+m*n*self.cpu_output_cycles
         tpu=(traffic['register_transactions_min']*self.register_cycles+
              traffic['operand_word_writes']*self.word_packing_cycles+
              traffic['launches']*self.launch_cycles+
              traffic['result_reads']*self.result_store_cycles)
-        return dict(model=self.name,cpu_cycles=cpu,tpu_cycles=tpu,**traffic,
+        return dict(model=self.name,cpu_cycles=cpu,tpu_cycles=tpu,**traffic,schedule_policy=schedule_policy,
                     minimum_speedup=self.minimum_speedup,
                     profitable=tpu*self.minimum_speedup<cpu)
 

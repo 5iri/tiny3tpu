@@ -137,6 +137,33 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME stablehlo_mmio_codegen
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mmio_codegen.py)
   set_tests_properties(stablehlo_mmio_codegen PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME stablehlo_transformer
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_transformer_compiler.py)
+  set_tests_properties(stablehlo_transformer PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME stablehlo_prepacked_inputs
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prepacked_inputs.py)
+  set_tests_properties(stablehlo_prepacked_inputs PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_test(NAME stablehlo_common_subexpressions
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_common_subexpressions.py)
+  set_tests_properties(stablehlo_common_subexpressions PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME stablehlo_shared_matmul_batching
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_shared_matmul_batching.py)
+  set_tests_properties(stablehlo_shared_matmul_batching PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME stablehlo_stream_projection
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stream_projection_compiler.py)
+  set_tests_properties(stablehlo_stream_projection PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_test(NAME stablehlo_stream_float
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stream_float_compiler.py)
+  set_tests_properties(stablehlo_stream_float PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_test(NAME stablehlo_stream_vector
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stream_vector_compiler.py)
+  set_tests_properties(stablehlo_stream_vector PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_test(NAME stablehlo_linear_lookup
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_linear_lookup.py)
+  set_tests_properties(stablehlo_linear_lookup PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_test(NAME stablehlo_bitcast_compiler
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bitcast_compiler.py)
+  set_tests_properties(stablehlo_bitcast_compiler PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 find_program(TINY3TPU_IVERILOG iverilog)
